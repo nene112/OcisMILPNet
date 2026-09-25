@@ -1,4 +1,5 @@
 #include "ocis_scip_utils.h"
+#include "ocis_solve_progress.h"
 #include <cmath>
 
 // Standalone-retained implementation set.
@@ -1246,21 +1247,10 @@ void OCIS_scip::MILP_write_output(MILP_param& input_param,MILP_result& result,st
 
       for (const auto& [code, process] : action_j.items())
       {
-          // 
+          // Map a gate name to its unit code. GetCode returns the name unchanged
+          // when the mapping tables do not cover it, so an unmapped case keeps its
+          // own names instead of writing an empty file.
           std::string target_name = mapper.GetCode(code);
-
-          if (target_name.empty())
-          {
-              std::cout << "未找到匹配关系: " << code << std::endl;
-              continue;
-          }
-
-          std::cout << code
-                    << " -> "
-                    << target_name
-                    << std::endl;
-
-          
           new_action_j[target_name] = process;
       }
 
@@ -3177,6 +3167,32 @@ void ResultJsonToAction(
 
  OCIS_scip::MILP_result OCIS_scip::MILP_ocis_solver_LP_PathwaysPlanning_sparsity(OCIS_scip::MILP_param& input_param) {
     OCIS_scip::MILP_result result;
+    // Bisection switches for diagnosing an infeasible model: set the environment
+    // variable to 1 to drop that constraint family from the LP and see whether the
+    // model becomes solvable, which localises the conflict. All default to 0, i.e.
+    // the normal, fully constrained model.
+    //   OCIS_SKIP_W_CONS=1         drop every hard W == W_input equality
+    //   OCIS_SKIP_PINNED_W_CONS=1  drop only the ones whose required volume sits at
+    //                              the deliverable limit (they force Q == maxFlow
+    //                              in every period, leaving the gate no slack)
+    //   OCIS_SKIP_BALANCE_CONS=1   drop the pool mass balances
+    //   OCIS_SKIP_YGAP_CONS=1      drop the pool level-gap constraints
+    const auto skip_family = [](const char* name) {
+      const char* value = std::getenv(name);
+      return value != nullptr && *value != '\0' && std::atoi(value) != 0;
+    };
+    const bool skip_W_cons = skip_family("OCIS_SKIP_W_CONS");
+    const bool skip_balance_cons = skip_family("OCIS_SKIP_BALANCE_CONS");
+    const bool skip_yGap_cons = skip_family("OCIS_SKIP_YGAP_CONS");
+    const bool skip_pinned_W_cons = skip_family("OCIS_SKIP_PINNED_W_CONS");
+    if (skip_W_cons || skip_balance_cons || skip_yGap_cons || skip_pinned_W_cons) {
+      std::cout << "[diagnostic] dropping constraint family:"
+                << (skip_W_cons ? " W_hard(all)" : "")
+                << (skip_pinned_W_cons ? " W_hard(pinned at capacity)" : "")
+                << (skip_balance_cons ? " FlowBalance" : "")
+                << (skip_yGap_cons ? " yGap" : "") << std::endl;
+    }
+    ocis_progress_raise_solve_call_limit(1);
     // A physical gate can occur in edges.csv in more than one role.  Its
     // canonical Point::type is taken from the first occurrence, so relying on
     // that single value can misclassify a type-2 irrigation turnout as a
@@ -3201,13 +3217,57 @@ void ResultJsonToAction(
              (irrigation_delivery || gate.fixed != 1) &&
              gate.fixed_W == 1 && gate.W_input > 0;
     };
-    for (int i = 0; i < input_params.topo_dicts.gates.size(); i++) {
-
-      Ocis_edges::Point* g =
-        &input_params.topo_dicts.gates[i];
-      if (g->fixed_W == 1) {
-        cout << g->W_input << endl;;
+    // Exactly the gates that receive a hard W(i) == W_input equality below.
+    const auto is_hard_W_cons_gate = [&](const Ocis_edges::Point& gate) {
+      const bool irrigation_gate =
+          gate.id >= 0 && gate.id < input_param.num_vars &&
+          is_irrigation_gate[gate.id];
+      if (irrigation_gate) {
+        return gate.fixed_W == 1 && gate.W_input > 0;
       }
+      return gate.fixed_W == 1 && gate.W_input >= 0 && gate.type != 0 &&
+             !is_auxiliary_gate(gate);
+    };
+
+    // The hard W equality is unconditional, so a required volume above what the
+    // gate can physically pass over the horizon (maxFlow * dt * time_vars) makes
+    // the whole model infeasible instead of merely short.  Cap the requirement at
+    // the physical limit and report every gate that was capped.
+    //
+    // The cap deliberately stays a little below 100% of maxFlow.  At exactly
+    // maxFlow the only way to reach the required volume is Q == maxFlow in every
+    // period, which leaves the gate no slack to satisfy the pool balance and the
+    // boundary conditions -- that is itself infeasible.  Leaving a margin keeps
+    // the volume spreadable over the horizon.
+    const double kMaxDeliverableFraction = 0.99;
+    const double W_capacity_seconds =
+        static_cast<double>(input_param.dt) * input_param.time_vars;
+    int W_capped_n = 0;
+    double W_capped_total = 0.0;
+    for (int i = 0; i < input_param.num_vars; ++i) {
+      Ocis_edges::Point* g = &input_param.topo_dicts.gates[i];
+      if (!is_hard_W_cons_gate(*g) || g->maxFlow <= 0) {
+        continue;
+      }
+      const double deliverable_W =
+          g->maxFlow * W_capacity_seconds * kMaxDeliverableFraction;
+      if (g->W_input <= deliverable_W) {
+        continue;
+      }
+      std::cout << "[W_capacity] " << g->name
+                << ": required_W=" << g->W_input
+                << " m3 exceeds deliverable_W=" << deliverable_W
+                << " m3 (maxFlow=" << g->maxFlow
+                << " m3/s over " << input_param.time_vars
+                << " periods); capped to the physical limit" << std::endl;
+      W_capped_total += static_cast<double>(g->W_input) - deliverable_W;
+      g->W_input = static_cast<int>(std::llround(deliverable_W));
+      ++W_capped_n;
+    }
+    if (W_capped_n > 0) {
+      std::cout << "[W_capacity] capped " << W_capped_n
+                << " delivery requirement(s), total reduction "
+                << W_capped_total << " m3" << std::endl;
     }
 
     //Encourage larger regulating-gate flow
@@ -3262,8 +3322,6 @@ void ResultJsonToAction(
       if (p->irrigation_process == -1) {
         p->irrigation_process = dis(gen);
         p->waterlevel_threshold = dis(gen);
-        cout << p->irrigation_process << endl;
-        cout << p->waterlevel_threshold << endl;
       }
 
     }
@@ -3378,33 +3436,34 @@ void ResultJsonToAction(
       add_sum_t_cons(model, input_param.dt, Q, W, input_param.num_vars, input_param.time_vars, "W_sum");
       for (int i = 0; i < input_param.num_vars; ++i) {
         Ocis_edges::Point* g = &input_param.topo_dicts.gates[i];
-          if (U2G(g->name) == "孤城节制闸") {
-            int a = 0;
-          }
 
         const bool is_type2_irrigation_gate =
             g->id >= 0 && g->id < input_param.num_vars &&
             is_irrigation_gate[g->id];
-        if (is_type2_irrigation_gate) {
-          // Type-2 gates are irrigation deliveries, never surplus-water
-          // outlets. Bind every irrigation gate to its supplied volume; an
-          // absent/zero input demand therefore means W == 0.  This is based on
-          // the edge role rather than the potentially overwritten Point type.
-          const double required_irrigation_volume =
-              g->fixed_W == 1 && g->W_input > 0 ? g->W_input : 0.0;
-          add_Equal_cons(model, 1, W(i), required_irrigation_volume,
-                         0.0, 0.0, g->id, 0, "W_irrigation_hard_cons");
-        }
-        else if (g->fixed_W == 1 && g->W_input >= 0 && g->type != 0 &&
-                 !is_auxiliary_gate(*g)) {
-          // Every supplied delivery volume is a hard requirement. Auxiliary
-          // type-1/type-6 variables are deliberately excluded from demand.
-          add_Equal_cons(model, 1, W(i), g->W_input, 0.0, 0.0,
-                         g->id, 0, "W_hard_cons");
-          if (U2G(g->name) == "东一支") {
-            int a = 0;
+        // Irrigation deliveries are bound to their supplied volume (an absent or
+        // zero demand means W == 0); other fixed gates to the volume they were
+        // allocated. Auxiliary type-1/type-6 flows are never demand. The capacity
+        // cap above already applied the same gate selection.
+        const double required_W = is_type2_irrigation_gate
+            ? (g->fixed_W == 1 && g->W_input > 0 ? g->W_input : 0.0)
+            : static_cast<double>(g->W_input);
+        const bool pinned_at_capacity =
+            g->maxFlow > 0 &&
+            required_W >= g->maxFlow * input_param.dt * input_param.time_vars;
+        if (is_hard_W_cons_gate(*g) && !skip_W_cons &&
+            !(skip_pinned_W_cons && pinned_at_capacity)) {
+          if (required_W > g->maxFlow * input_param.dt * input_param.time_vars + 1e-6) {
+            std::cout << "[W_capacity] RESIDUAL " << g->name
+                      << ": W(i)=" << required_W << " still exceeds maxFlow*dt*T="
+                      << g->maxFlow * input_param.dt * input_param.time_vars
+                      << " at constraint time (type=" << g->type
+                      << " fixed_W=" << g->fixed_W
+                      << " irrigation=" << is_type2_irrigation_gate << ")"
+                      << std::endl;
           }
-          //add_min_Gap_cons(model, W(i), WGap(i), input_param, i, 0, g->W_input, "WGap_cons");
+          add_Equal_cons(model, 1, W(i), required_W, 0.0, 0.0, g->id, 0,
+                         is_type2_irrigation_gate ? "W_irrigation_hard_cons"
+                                                  : "W_hard_cons");
         }
 
         //Initial conditions
@@ -3515,7 +3574,9 @@ void ResultJsonToAction(
       }
 
       // ********** **********Initial conditions ********************//
-      add_FlowBalance_internalModel_cons(model, input_param, Q, y, true, "FlowBalance_internal_model_");
+      if (!skip_balance_cons) {
+        add_FlowBalance_internalModel_cons(model, input_param, Q, y, true, "FlowBalance_internal_model_");
+      }
       //add_BiggerFlow_dynamic_internalModel_cons(model, input_param, x, "FlowBalance_dynamic_model_");
 
       for (int i = 0; i < input_param.num_pools; ++i) {
@@ -3533,13 +3594,15 @@ void ResultJsonToAction(
           time_t k_t = StringToTime_t(input_param.time_start) + (j * input_param.dt);
 
           double Uy = GateScheduleLinearInterpolate(input_param.boundary_stage[g_end_name], k_t);
-          if (Uy > 0) {
-            add_min_Gap_cons(model, y(i, j), yGap(i, j), input_param, i, j, Uy, "yGap_designflow_cons");
-            //add_Equal_cons(model, 1, y(i, j), Uy, i, j, "y_hard_cons");                                       //Forcing upstream and downstream regulating-gate flows may cause leakage-flow constraint violations
-          }
-          else
-          {
-            add_min_Gap_cons(model, y(i, j), yGap(i, j), input_param, i, j, p->pool_h_ic, "yGap_designflow_cons");
+          if (!skip_yGap_cons) {
+            if (Uy > 0) {
+              add_min_Gap_cons(model, y(i, j), yGap(i, j), input_param, i, j, Uy, "yGap_designflow_cons");
+              //add_Equal_cons(model, 1, y(i, j), Uy, i, j, "y_hard_cons");                                       //Forcing upstream and downstream regulating-gate flows may cause leakage-flow constraint violations
+            }
+            else
+            {
+              add_min_Gap_cons(model, y(i, j), yGap(i, j), input_param, i, j, p->pool_h_ic, "yGap_designflow_cons");
+            }
           }
 
 
@@ -3568,11 +3631,28 @@ void ResultJsonToAction(
         std::cout << "=== SCIP_OKAY ===\n";
 
       SCIP_STATUS status = SCIPgetStatus(model.getSCIP());
-        string model_lp_path = input_param.outputpath + "/model.lp";
-        SCIPwriteOrigProblem(model.getSCIP(), model_lp_path.c_str(), nullptr, FALSE);
+        // Dump the model for inspection. The case output directory is the natural
+        // home for it, but that directory is not always writable, so fall back to
+        // the working directory. Dumping is only useful when something is wrong
+        // with the model, and it is a multi-megabyte file, so only dump when the
+        // solve did not reach optimality.
+        const string model_lp_path = input_param.outputpath + "/model.lp";
+        if (status != SCIP_STATUS_OPTIMAL) {
+          if (SCIPwriteOrigProblem(model.getSCIP(), model_lp_path.c_str(),
+                                   nullptr, FALSE) != SCIP_OKAY) {
+            const string fallback_lp_path = "model_dump.lp";
+            if (SCIPwriteOrigProblem(model.getSCIP(), fallback_lp_path.c_str(),
+                                     nullptr, FALSE) == SCIP_OKAY) {
+              std::cout << "[model dump] " << model_lp_path
+                        << " not writable; wrote " << fallback_lp_path
+                        << " in the working directory instead" << std::endl;
+            }
+          }
+        }
       // ========== 3. Solve and output ==========
         if (status != SCIP_STATUS_OPTIMAL) {
-          std::cout << "[Solve Label] Can't find optimal solution" << std::endl;
+          std::cout << "[Solve Label] Can't find optimal solution (status="
+                    << static_cast<int>(status) << ")" << std::endl;
 
 
           if (input_param.W_based_optimalAllocation == 1 && result.find_optimal_solution_label != 1) {
@@ -3657,9 +3737,21 @@ void ResultJsonToAction(
           weights[i].resize(input_param.time_vars);
         }
 
+        // Schedule compression state.  Declared here so the closing summary can
+        // report it after the IRL1 loop; only filled in per-gate mode.
+        bool per_gate_deadline = false;
+        std::vector<int> allowed_max_j;
+        std::vector<int> deadline_lb;
+        int allowed_max_j_global = input_param.time_vars - 1;
+        // The recovery solve runs with the hard fixing skipped, so the prefix it
+        // reports is not evidence that the prefix cannot be tightened further.
+        // OCIS_NO_EARLY_PREFIX_STOP=1 ignores that stop and keeps tightening.
+        const bool no_early_prefix_stop =
+            skip_family("OCIS_NO_EARLY_PREFIX_STOP");
+
         if (input_param.W_based_optimalAllocation == 1) {
           // Start iterative reweighting (IRL1) and variable pruning (Fix-and-Optimize)
-          
+
           // Core IRL1 parameters
           double epsilon_irl1 = 1e-3; // Smoothing parameter to avoid a zero denominator
           double C_scale = 10;       // Base penalty coefficient; adjust to the objective-function scale
@@ -3674,9 +3766,36 @@ void ResultJsonToAction(
 
 
 
-          // At the outer level (or as a class member), track the latest currently allowed delivery time
-// Initialize to the maximum time step
-          int allowed_max_j = input_param.time_vars - 1;
+          // Latest period each gate is still allowed to deliver in.  The global
+          // mode uses one shared value for every gate (the historical behaviour);
+          // the per-gate mode gives every gate its own deadline, so a gate that
+          // needs the whole horizon no longer holds back the gates that can
+          // finish much earlier.  OCIS_PER_GATE_DEADLINE=1 selects per-gate.
+          per_gate_deadline = skip_family("OCIS_PER_GATE_DEADLINE");
+          allowed_max_j.assign(input_param.num_vars, input_param.time_vars - 1);
+          // Physical lower bound on the deadline: delivering W_input needs at
+          // least ceil(W_input / (maxFlow*dt)) active periods, so the last active
+          // period index cannot be below ceil(L0_num)-1.
+          deadline_lb.assign(input_param.num_vars, input_param.time_vars - 1);
+          for (int lb_i = 0; lb_i < input_param.num_vars; ++lb_i) {
+            const Ocis_edges::Point* lb_gate = &input_param.topo_dicts.gates[lb_i];
+            if (!is_delivery_demand_gate(*lb_gate) || lb_gate->maxFlow <= 0 ||
+                lb_gate->W_input <= 0) {
+              continue;
+            }
+            const double L0_num =
+                static_cast<double>(lb_gate->W_input) /
+                (lb_gate->maxFlow * input_param.dt);
+            const int need_periods = static_cast<int>(std::ceil(L0_num));
+            deadline_lb[lb_i] =
+                std::max(0, std::min(input_param.time_vars - 1,
+                                     need_periods - 1));
+          }
+          allowed_max_j_global = input_param.time_vars - 1;
+          const auto gate_deadline = [&](int gate_index) {
+            return per_gate_deadline ? allowed_max_j[gate_index]
+                                     : allowed_max_j_global;
+          };
           // If infeasible, temporarily skip this round of hard fixing on the retry
           bool skip_hard_fix_once = false;
 
@@ -3688,7 +3807,12 @@ void ResultJsonToAction(
           // schedule.  Continue until the active horizon reaches its smallest
           // feasible prefix (or all periods have been tested).
           const int max_irl1_iterations = input_param.time_vars + 1;
+          ocis_progress_raise_solve_call_limit(1 + max_irl1_iterations);
           for (int iter = 0; iter < max_irl1_iterations; iter++) {
+            if (ocis_progress_solve_call_limit_reached()) {
+              std::cout << "[IRL1] stop at host solveCall limit" << std::endl;
+              break;
+            }
 
             model.resetModelPreserveSolution(scip);
 
@@ -3734,7 +3858,7 @@ void ResultJsonToAction(
                 if (!is_service_gate) {
                   continue;
                 }
-                for (int compact_j = allowed_max_j + 1;
+                for (int compact_j = gate_deadline(compact_i) + 1;
                      compact_j < input_param.time_vars;
                      ++compact_j) {
                   SCIP_VAR* q_var = Q(compact_i, compact_j);
@@ -3832,7 +3956,7 @@ void ResultJsonToAction(
                   // =========================================================
                   if (!skip_hard_fix_once &&
                     iter >= 0 &&
-                    j > allowed_max_j) {
+                    j > gate_deadline(i)) {
                     SCIPchgVarUb(scip, Q(i, j), 0.0);  // Physically disallow flow in this period
                     SCIPchgVarObj(scip, Q(i, j), 0.0); // Set the objective coefficient to zero
                     continue; // Skip all subsequent reweighting for this variable
@@ -3901,7 +4025,7 @@ void ResultJsonToAction(
 
                     // Key: use an independent tv_weight for fabs_dQ; do not multiply by diff_ratio or r_weight.
                    // Multiply by a constant base (e.g., 1000) so the smoothing penalty is sufficiently strong
-                    if (j < allowed_max_j) {
+                    if (j < gate_deadline(i)) {
                       // Keep smoothing secondary to early completion; the
                       // old amplified TV cost favored month-long flat flow.
                       SCIPchgVarObj(
@@ -4091,7 +4215,7 @@ void ResultJsonToAction(
 
               cout
                 << "[Solve Label] allowed_max_j = "
-                << allowed_max_j
+                << allowed_max_j_global
                 << endl;
 
               cout << "optimal" << endl;
@@ -4100,7 +4224,7 @@ void ResultJsonToAction(
 
               cout
                 << "[Solve Label] allowed_max_j = "
-                << allowed_max_j
+                << allowed_max_j_global
                 << endl;
 
               cout
@@ -4117,8 +4241,14 @@ void ResultJsonToAction(
             infeasible_retry_count = 0;
 
 
-            // 1. Detect the latest gate-opening time in the current solution
+            // 1. Detect the last period each gate is still active in.
+            // The global mode only needs the latest active period across all
+            // gates, which is what the historical tightening step used.  The
+            // per-gate mode needs the same measurement for every single gate, so
+            // that the gates that can finish early are compressed independently of
+            // the gates that need the whole horizon.
             int current_last_active_j = -1;
+            std::vector<int> gate_last_active(input_param.num_vars, -1);
             for (int j = input_param.time_vars - 1; j >= 0; --j) {
               bool has_flow = false;
               for (int i = 0; i < input_param.num_vars; ++i) {
@@ -4127,34 +4257,85 @@ void ResultJsonToAction(
                 if (is_delivery_demand_gate(active_gate) &&
                     model.getSolution(Q(i, j)) > zero_tolerance) {
                   has_flow = true;
-                  break;
+                  if (gate_last_active[i] < 0) {
+                    gate_last_active[i] = j;
+                  }
                 }
               }
-              if (has_flow) {
+              if (has_flow && current_last_active_j < 0) {
                 current_last_active_j = j;
+              }
+              if (current_last_active_j >= 0 && !per_gate_deadline) {
                 break;
               }
             }
 
             // A tighter prefix was infeasible and this recovery solve restored
             // the previous feasible bounds, so the current prefix is minimal.
-            if (recovered_minimum_prefix) {
+            // NOTE: this solve ran with the hard fixing skipped, so the prefix it
+            // reports is not a proof that the prefix is infeasible to tighten
+            // further; treat the reported number as indicative only.
+            if (recovered_minimum_prefix && !per_gate_deadline &&
+                !no_early_prefix_stop) {
               cout << "[IRL1] minimum feasible active prefix found: 0.."
                    << current_last_active_j << endl;
               break;
             }
 
-            // 2. Core step: if the latest time is found, force the horizon one time step earlier in the next iteration
-            if (current_last_active_j != -1 && current_last_active_j <= allowed_max_j) {
+            // 2. Core step: move each gate's deadline onto the last period it
+            // actually used, never below the gate's physical lower bound.  A gate
+            // that is already at its lower bound stays there.
+            if (per_gate_deadline) {
+              for (int i = 0; i < input_param.num_vars; ++i) {
+                if (gate_last_active[i] < 0) {
+                  continue;
+                }
+                const int tightened = std::max(
+                    deadline_lb[i], std::min(allowed_max_j[i],
+                                             gate_last_active[i]));
+                allowed_max_j[i] = tightened;
+              }
+            }
+            else if (current_last_active_j != -1 &&
+                     current_last_active_j <= allowed_max_j_global) {
               // Remove one time step per iteration (or two for more aggressive compression)
-              allowed_max_j = current_last_active_j - 1;
+              allowed_max_j_global = current_last_active_j - 1;
             }
           }
-
-
-
         }
-  
+
+        // Report where each gate ended up. The per-gate deadline is the schedule
+        // compression this whole loop exists to produce, so show the spread
+        // instead of only the global scalar.
+        if (per_gate_deadline) {
+          int deadline_sum = 0;
+          int deadline_max = -1;
+          int at_lower_bound = 0;
+          int counting = 0;
+          for (int i = 0; i < input_param.num_vars; ++i) {
+            const Ocis_edges::Point& report_gate =
+                input_param.topo_dicts.gates[i];
+            // Only gates that actually carry demand have a meaningful deadline; a
+            // gate with no demand sits at zero periods and would otherwise pad the
+            // "at lower bound" count.
+            if (!is_delivery_demand_gate(report_gate) ||
+                report_gate.fixed_W != 1 || report_gate.W_input <= 0) {
+              continue;
+            }
+            ++counting;
+            deadline_sum += allowed_max_j[i] - deadline_lb[i] + 1;
+            deadline_max =
+                std::max(deadline_max, allowed_max_j[i] - deadline_lb[i] + 1);
+            if (allowed_max_j[i] <= deadline_lb[i]) {
+              ++at_lower_bound;
+            }
+          }
+          std::cout << "[deadline] per-gate: demand_gates=" << counting
+                    << " periods_above_lower_bound=" << deadline_sum
+                    << " max_above_lower_bound=" << deadline_max
+                    << " at_lower_bound=" << at_lower_bound << std::endl;
+        }
+
         for (int i = 0; i < input_param.num_pools; ++i) {
           Ocis_edges::Edges* p = &input_param.topo_dicts.pools[i];
           for (int j = 0; j < input_param.time_vars; ++j) {
@@ -4185,6 +4366,48 @@ void ResultJsonToAction(
           if (g->type == 2) {
             result.solution["W_completed_ratio"][g->name].push_back(W_completed_ratio);
           }
+        }
+
+        // Report the compressed schedule that was actually produced.  The
+        // deadline bookkeeping above says what each gate was allowed to do; this
+        // says what it ended up doing, which is the number the compression is
+        // judged by.  It has to run after the Q vectors are filled in.
+        {
+          int active_total = 0;
+          int floor_total = 0;
+          int demand_gates = 0;
+          int at_floor = 0;
+          for (int i = 0; i < input_param.num_vars; ++i) {
+            const Ocis_edges::Point& report_gate =
+                input_param.topo_dicts.gates[i];
+            if (!is_delivery_demand_gate(report_gate) ||
+                report_gate.fixed_W != 1 || report_gate.W_input <= 0) {
+              continue;
+            }
+            ++demand_gates;
+            const int floor_periods =
+                (i < static_cast<int>(deadline_lb.size()))
+                    ? deadline_lb[i] + 1
+                    : input_param.time_vars;
+            floor_total += floor_periods;
+            int active = 0;
+            const auto found = result.solution["Q"].find(report_gate.name);
+            if (found != result.solution["Q"].end()) {
+              for (double q_value : found->second) {
+                if (q_value > 1e-3) {
+                  ++active;
+                }
+              }
+            }
+            active_total += active;
+            if (active <= floor_periods) {
+              ++at_floor;
+            }
+          }
+          std::cout << "[schedule] demand_gates=" << demand_gates
+                    << " active_periods=" << active_total
+                    << " floor_periods=" << floor_total
+                    << " at_floor=" << at_floor << std::endl;
         }
       }
       else if (status == SCIP_STATUS_UNBOUNDED) {
@@ -4243,7 +4466,6 @@ void ResultJsonToAction(
       Ocis_edges::Point* g = &input_params.topo_dicts.gates[i];
       if (STime.contains(g->level1)) {
         g->W_input = STime[g->level1].begin()->second;
-        cout << g->W_input << endl;
         if (STime[g->level1].size() > 1) {
           double step_W = 0;
           for (auto sub_iter = STime[g->level1].begin(); sub_iter != STime[g->level1].end(); sub_iter++) {
@@ -4290,9 +4512,6 @@ void ResultJsonToAction(
         g->W_shortage_ratio = -(shortage);
       }
     }
-
-
-    cout << "done" << endl;
 
   }
 

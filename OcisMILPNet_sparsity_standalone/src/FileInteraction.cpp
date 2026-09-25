@@ -1,4 +1,4 @@
-﻿#include "FileInteraction.h"
+#include "FileInteraction.h"
 
 std::ofstream gateFlowVolumeFile;
 std::ofstream changeQFile;
@@ -1331,30 +1331,13 @@ bool isValidUTF8(const std::string& string) {
 bool isExist(string filepath) {
   std::ifstream file(filepath);
 
-  if (file) {
-    std::cout << "file : " << filepath << " -> exist." << std::endl;
-    return true;
-  }
-  else {
-    std::cout <<"file : " << filepath << " ->  Not exist."<< std::endl;
-    return false;
-  }
-
+  return static_cast<bool>(file);
 }
 bool isDirExist(const std::string& dirpath)
 {
     namespace fs = std::filesystem;
 
-    if (fs::exists(dirpath) && fs::is_directory(dirpath))
-    {
-        std::cout << "dir : " << dirpath << " -> exist." << std::endl;
-        return true;
-    }
-    else
-    {
-        std::cout << "dir : " << dirpath << " -> Not exist." << std::endl;
-        return false;
-    }
+    return fs::exists(dirpath) && fs::is_directory(dirpath);
 }
 
 void check_elements_is_null(h_csv& edges, int row, int col) {
@@ -3406,8 +3389,6 @@ std::map<string, std::map<string, std::map<string, double >>> get_sluice_Eopen(j
 
   }
 
-  cout << "done" << endl;
-
   return data_map;
 }
 
@@ -3436,8 +3417,6 @@ process_T get_sluice_AverageEopen(json data_j) {
       }
     }
   }
-
-  cout << "done" << endl;
 
   return data_map;
 
@@ -3563,7 +3542,6 @@ void addDemandProcess(
     {
          demandMap[gateName][t] = demandFlow;
     }
-    cout << "done" << endl;
 }
 
 void ConvertBoundaryFlowTime(
@@ -3716,6 +3694,11 @@ std::string WaterUnitMapper::GetTarget(
     return it2->second;
 }
 
+// Reverse lookup: a target name (usually a Chinese gate name) -> its unit code.
+// Returns the input unchanged when the name is not in the mapping tables, so a
+// case that is not covered by the tables keeps its own names instead of losing
+// them: callers that key a result on the return value would otherwise collapse
+// every unmatched name onto the same empty key.
 std::string WaterUnitMapper::GetCode(
     const std::string& target) const
 {
@@ -3732,7 +3715,7 @@ std::string WaterUnitMapper::GetCode(
     }
 
     if (unit.empty())
-        return "";
+        return target;
 
     // unit -> code
     for (const auto& [key, value] : code_to_unit_)
@@ -3741,5 +3724,5 @@ std::string WaterUnitMapper::GetCode(
             return key;
     }
 
-    return "";
+    return target;
 }
